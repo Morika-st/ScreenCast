@@ -115,8 +115,19 @@ class MainActivity : Activity() {
     @Volatile private var connected = false
 
     private val retryRun = Runnable { if (connected) startLive() }
+    private var watchStart = 0L
     private val watchRun = Runnable {
-        if (connected && !rendered) onLiveFailed("картинка не пришла за 7 секунд")
+        if (connected && !rendered) {
+            val waited = System.currentTimeMillis() - watchStart
+            // компьютер ещё готовит поток (идёт буферизация): ждём, а не снижаем качество зря,
+            // иначе каждый новый запрос заставляет компьютер начинать всё заново
+            if (player?.playbackState == Player.STATE_BUFFERING && waited < 25000) {
+                say("Компьютер готовит картинку… ${waited / 1000} с", 4)
+                ui.postDelayed(watchRun, 3000)
+            } else {
+                onLiveFailed("картинка не пришла за ${waited / 1000} с")
+            }
+        }
     }
     private val hideDebug = Runnable { debug.visibility = View.GONE }
 
@@ -448,6 +459,7 @@ class MainActivity : Activity() {
         p.prepare()
         p.playWhenReady = true
         ui.removeCallbacks(watchRun)
+        watchStart = System.currentTimeMillis()
         ui.postDelayed(watchRun, 7000)
     }
 
@@ -466,7 +478,8 @@ class MainActivity : Activity() {
         } else {
             // Картинка так и не появилась: снижаем качество, в конце — браузерный режим
             attempt++
-            if (attempt <= 2) {
+            // запасной браузерный режим (с большой задержкой) — только в самом конце, после нескольких попыток
+            if (attempt <= 6) {
                 say("Не получилось ($reason). Снижаю качество…", 8)
                 player?.stop()
                 scheduleRetry(600)

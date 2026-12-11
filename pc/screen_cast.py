@@ -78,6 +78,7 @@ class State:
         self.last_error = ""
         self.audio_on = True       # передавать звук компьютера
         self.volume = 100          # громкость 0..100 (0 — тишина), меняется на лету
+        self.audio_device = None   # имя выбранного источника звука; None — динамики по умолчанию
         self.audio_error = ""
         self.last_ping = 0.0       # когда ТВ в последний раз стучался в /ping (автопоиск)
         self.last_ping_ip = ""
@@ -131,6 +132,11 @@ atexit.register(kill_all)
 
 def _loopback_candidates(p, pa):
     """Устройства для записи звука: сначала динамики по умолчанию, затем все остальные."""
+    if state.audio_device:  # источник выбран вручную — берём только его
+        for lb in p.get_loopback_device_info_generator():
+            if lb["name"] == state.audio_device:
+                return [lb]
+        raise RuntimeError(f"выбранный источник звука не найден: {state.audio_device}")
     out, seen = [], set()
 
     def add(d):
@@ -161,59 +167,112 @@ def _loopback_candidates(p, pa):
     return out
 
 
+AUDIO_CACHE = {"ok": None, "fail_until": 0.0, "fail_msg": ""}
+
+
+def list_loopbacks():
+    """Имена устройств, звук которых можно передавать (динамики, наушники, HDMI…)."""
+    if not IS_WIN:
+        return []
+    try:
+        import pyaudiowpatch as pa
+        p = pa.PyAudio()
+        try:
+            names = [d["name"] for d in p.get_loopback_device_info_generator()]
+        finally:
+            p.terminate()
+        return list(dict.fromkeys(names))
+    except Exception:
+        return []
+
+
+AUDIO_LISTER = list_loopbacks  # в тестах подменяется
+
+
+def short_dev(name, n=34):
+    name = name.replace(" [Loopback]", "")
+    return name if len(name) <= n else name[:n - 1] + "…"
+
+
 def open_loopback():
     """Звук Windows (всё, что играет на компьютере): WASAPI loopback через pyaudiowpatch.
     Перебирает устройства и параметры, пока что-то не откроется (на разных звуковых картах
     подходят разные частоты и число каналов — «Unanticipated host error» как раз про это).
+    Удачный вариант запоминается; если ничего не подошло, минуту не пробуем снова, чтобы
+    не задерживать начало трансляции при каждом подключении телевизора.
     Возвращает (частота, каналы, очередь кусочков звука, функция закрытия)."""
     if not IS_WIN:
         raise RuntimeError("звук поддерживается только в Windows")
+    if AUDIO_CACHE["fail_until"] > time.time():
+        raise RuntimeError(AUDIO_CACHE["fail_msg"])
     import pyaudiowpatch as pa
     p = pa.PyAudio()
     errors = []
+    deadline = time.time() + 3.0  # на весь перебор — не больше трёх секунд
     try:
-        cands = _loopback_candidates(p, pa)
-        if not cands:
-            raise RuntimeError("не найдено устройство для записи звука")
-        for dev in cands:
+        plan = []
+        for dev in _loopback_candidates(p, pa):
             drate, dch = int(dev["defaultSampleRate"]), int(dev["maxInputChannels"])
             rates = [r for i, r in enumerate([drate, 48000, 44100]) if r not in [drate, 48000, 44100][:i]]
             chans = [c for i, c in enumerate([dch, 2, 1]) if c > 0 and c not in [dch, 2, 1][:i]]
             for rate in rates:
                 for ch in chans:
-                    for fpb in (rate // 100, 0):
-                        q = queue.Queue()
+                    for fpb in (512, 0, rate // 100, 1024):
+                        for fmt in (pa.paInt16, pa.paFloat32):  # у части карт рабочий формат только float32
+                            plan.append((dev, rate, ch, fpb, fmt))
 
-                        def callback(data, frames, tinfo, status, q=q):
-                            q.put(data)
-                            return (None, pa.paContinue)
+        def likely(it):  # сначала самые правдоподобные сочетания, редкие — в конец
+            dev, rate, ch, fpb, fmt = it
+            drate, dch = int(dev["defaultSampleRate"]), int(dev["maxInputChannels"])
+            return (rate != drate or ch != dch, ch != 2)
+        plan.sort(key=likely)  # сортировка устойчивая: внутри группы порядок «512, авто, 10 мс…», int16 до float32
+        if not plan:
+            raise RuntimeError("не найдено устройство для записи звука")
+        good = AUDIO_CACHE["ok"]
+        if good:  # то, что получилось в прошлый раз, пробуем первым
+            plan.sort(key=lambda it: (it[0]["index"], it[1], it[2], it[3], it[4]) != good)
+        for dev, rate, ch, fpb, fmt in plan:
+            if time.time() > deadline:
+                errors.append("слишком долго подбираем параметры")
+                break
+            q = queue.Queue()
 
-                        try:
-                            stream = p.open(format=pa.paInt16, channels=ch, rate=rate,
-                                            frames_per_buffer=fpb, input=True,
-                                            input_device_index=dev["index"],
-                                            stream_callback=callback)
-                        except Exception as e:
-                            errors.append(f"{dev['name']} {rate}/{ch}: {e}")
-                            continue
+            def callback(data, frames, tinfo, status, q=q, flt=(fmt == pa.paFloat32)):
+                if flt:  # в ffmpeg отдаём всегда 16 бит
+                    f = array("f")
+                    f.frombytes(data)
+                    data = array("h", [max(-32768, min(32767, int(v * 32767))) for v in f]).tobytes()
+                q.put(data)
+                return (None, pa.paContinue)
 
-                        def close(stream=stream):
-                            try:
-                                stream.stop_stream()
-                                stream.close()
-                            finally:
-                                p.terminate()
-                        return rate, ch, q, close
+            try:
+                stream = p.open(format=fmt, channels=ch, rate=rate, frames_per_buffer=fpb,
+                                input=True, input_device_index=dev["index"], stream_callback=callback)
+            except Exception as e:
+                errors.append(f"{dev['name']} {rate}/{ch} буфер {fpb} формат {fmt}: {e}")
+                continue
+            AUDIO_CACHE["ok"] = (dev["index"], rate, ch, fpb, fmt)
+
+            def close(stream=stream):
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                finally:
+                    p.terminate()
+            return rate, ch, q, close
     except Exception:
         p.terminate()
         raise
     p.terminate()
+    AUDIO_CACHE["ok"] = None
+    msg = errors[0] if errors else "не удалось открыть запись звука"
+    AUDIO_CACHE["fail_until"], AUDIO_CACHE["fail_msg"] = time.time() + 60, msg
     try:  # подробности — в лог, чтобы можно было разобраться
         with open(os.path.join(tempfile.gettempdir(), "screencast_audio.log"), "w", encoding="utf-8") as fh:
             fh.write("\n".join(errors))
     except OSError:
         pass
-    raise RuntimeError(errors[-1] if errors else "не удалось открыть запись звука")
+    raise RuntimeError(msg)
 
 
 AUDIO_OPENER = open_loopback  # в тестах подменяется
@@ -946,6 +1005,10 @@ def local_ip():
     return nets[0][0] if nets else "127.0.0.1"
 
 
+# ---------------------------------------------------------------- логотип
+LOGO_B64 = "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"  # значок окна (PNG 128x128, base64); создаётся скриптом tools/make_logo.py
+
+
 # ---------------------------------------------------------------- окно
 def mix(c1, c2, t):
     """Смешивает два цвета #rrggbb: t=0 даёт c1, t=1 даёт c2."""
@@ -985,16 +1048,33 @@ class App:
 
         with mss.mss() as sct:
             self.n_monitors = max(1, len(sct.monitors) - 1)
-        self.H = 740 + (90 if self.n_monitors > 1 else 0)
+        try:
+            self.audio_names = AUDIO_LISTER()
+        except Exception:
+            self.audio_names = []
+        self.H = self.compute_h()
         self.sliders, self.drag, self.dragfrac = {}, None, {}
         self.started = 0.0
 
         try:  # масштаб Windows (125%, 150%...): окно рисуем в базовых координатах и растягиваем
-            self.S = max(1.0, min(3.0, float(os.environ.get("SC_SCALE") or root.winfo_fpixels("1i") / 96)))
+            self.base_S = max(1.0, min(3.0, float(os.environ.get("SC_SCALE") or root.winfo_fpixels("1i") / 96)))
         except Exception:
-            self.S = 1.0
+            self.base_S = 1.0
+        # окно крупнее по умолчанию: во сколько раз — зависит от размера экрана (Ctrl и +/− меняют)
+        try:
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            auto = min(1.5, 0.88 * sh / (self.H * self.base_S), 0.9 * sw / (self.W * self.base_S))
+        except Exception:
+            auto = 1.0
+        self.zoom = max(1.0, float(os.environ.get("SC_ZOOM") or auto))
+        self.S = self.base_S * self.zoom
         root.tk.call("tk", "scaling", self.S * 96 / 72)
         root.title("ScreenCast")
+        try:  # значок окна и панели задач
+            self._icon = tk.PhotoImage(data=LOGO_B64)
+            root.iconphoto(True, self._icon)
+        except Exception:
+            pass
         root.geometry(f"{int(self.W * self.S)}x{int(self.H * self.S)}")
         root.resizable(False, False)
         root.configure(bg=BG)
@@ -1007,6 +1087,10 @@ class App:
         c.bind("<B1-Motion>", self.on_drag)
         c.bind("<ButtonRelease-1>", self.on_release)
         c.bind("<Motion>", self.on_motion)
+        for seq, step in (("<Control-plus>", .1), ("<Control-equal>", .1), ("<Control-KP_Add>", .1),
+                          ("<Control-minus>", -.1), ("<Control-KP_Subtract>", -.1)):
+            root.bind(seq, lambda e, st=step: self.zoom_by(st))
+        root.bind("<Control-MouseWheel>", lambda e: self.zoom_by(.1 if e.delta > 0 else -.1))
 
         threading.Thread(target=detect_hw, daemon=True).start()
         self.draw_static()
@@ -1015,6 +1099,32 @@ class App:
         self.apply_settings()
         self.animate()
         self.tick()
+
+    # ---------- размер окна ----------
+    def compute_h(self):
+        y = 692  # низ блоков «качество» и «звук»
+        if self.audio_names:
+            y += 72
+        if self.n_monitors > 1:
+            y += 90
+        return y + 48
+
+    def resize_window(self):
+        """Перерисовывает окно под новый масштаб или число строк."""
+        self.H = self.compute_h()
+        self.S = self.base_S * self.zoom
+        self.root.tk.call("tk", "scaling", self.S * 96 / 72)
+        self.c.config(width=int(self.W * self.S), height=int(self.H * self.S))
+        self.root.geometry(f"{int(self.W * self.S)}x{int(self.H * self.S)}")
+        self.c.delete("all")
+        self.draw_static()
+        self._btn_key = None
+        self.draw_dynamic()
+        self.draw_button()
+
+    def zoom_by(self, step):
+        self.zoom = max(0.8, min(2.2, round(self.zoom + step, 2)))
+        self.resize_window()
 
     # ---------- рисование ----------
     def dark_titlebar(self):
@@ -1100,27 +1210,35 @@ class App:
         self.sliders = {}
         qf = self.frac("q")
         qi = min(len(PRESETS) - 1, int(round(qf * (len(PRESETS) - 1))))
-        self.slider_head(526, "КАЧЕСТВО", PRESETS[qi][1])
-        self.slider("q", 558, qf, len(PRESETS))
+        y0 = 526
+        self.slider_head(y0, "КАЧЕСТВО", PRESETS[qi][1])
+        self.slider("q", y0 + 32, qf, len(PRESETS))
         for i, p in enumerate(PRESETS):
             x = self.SX1 + (self.SX2 - self.SX1) * i / (len(PRESETS) - 1)
-            c.create_text(x, 584, text=p[0], fill=TEXT if i == qi else MUTED,
+            c.create_text(x, y0 + 58, text=p[0], fill=TEXT if i == qi else MUTED,
                           font=("Segoe UI", 10, "bold" if i == qi else "normal"), tags="dyn")
+        y0 += 94
 
-        vol = state.volume
-        self.slider_head(620, "ЗВУК", f"{int(round(self.frac('vol') * 100 / 5)) * 5} %"
-                         if self.frac("vol") > 0 else "выключен")
-        self.slider("vol", 650, self.frac("vol"), None)
+        vf = self.frac("vol")
+        self.slider_head(y0, "ГРОМКОСТЬ", f"{int(round(vf * 100 / 5)) * 5} %" if vf > 0 else "выключен")
+        self.slider("vol", y0 + 30, vf, None)
+        y0 += 72
+
+        if self.audio_names:
+            n = len(self.audio_names) + 1
+            si = int(round(self.frac("src") * (n - 1)))
+            self.slider_head(y0, "ИСТОЧНИК ЗВУКА", "по умолчанию" if si == 0 else short_dev(self.audio_names[si - 1]))
+            self.slider("src", y0 + 30, self.frac("src"), n)
+            y0 += 72
 
         if self.n_monitors > 1:
             mi = int(round(self.frac("mon") * (self.n_monitors - 1))) + 1
-            self.slider_head(692, "МОНИТОР", f"№ {mi}")
-            self.slider("mon", 724, self.frac("mon"), self.n_monitors)
+            self.slider_head(y0, "МОНИТОР", f"№ {mi}")
+            self.slider("mon", y0 + 32, self.frac("mon"), self.n_monitors)
             for m in range(1, self.n_monitors + 1):
                 x = self.SX1 + (self.SX2 - self.SX1) * (m - 1) / (self.n_monitors - 1)
-                c.create_text(x, 750, text=str(m), fill=TEXT if m == mi else MUTED,
+                c.create_text(x, y0 + 58, text=str(m), fill=TEXT if m == mi else MUTED,
                               font=("Segoe UI", 10, "bold" if m == mi else "normal"), tags="dyn")
-        del vol
 
         # пояснение: что реально получилось / чем кодируем
         if state.note and state.tv_viewers:
@@ -1174,6 +1292,9 @@ class App:
             return state.preset / (len(PRESETS) - 1)
         if key == "vol":
             return state.volume / 100.0
+        if key == "src":
+            i = self.audio_names.index(state.audio_device) + 1 if state.audio_device in self.audio_names else 0
+            return i / max(1, len(self.audio_names))
         return (self.monitor - 1) / max(1, self.n_monitors - 1)
 
     def slider_head(self, y, title, value):
@@ -1254,6 +1375,13 @@ class App:
                 m = int(round(f * (self.n_monitors - 1))) + 1
                 if m != self.monitor:
                     self.set_monitor(m)
+            elif key == "src":
+                i = int(round(f * len(self.audio_names)))
+                dev = self.audio_names[i - 1] if i > 0 else None
+                if dev != state.audio_device:
+                    state.audio_device = dev
+                    AUDIO_CACHE["ok"], AUDIO_CACHE["fail_until"] = None, 0.0
+                    state.preset_ver += 1  # поток перезапустится с новым источником
         self.draw_dynamic()
 
     def on_motion(self, e):
@@ -1307,6 +1435,15 @@ class App:
         gen = state.gen
         state.running = True
         self.started = time.time()
+        try:  # устройства могли подключить или отключить
+            names = AUDIO_LISTER()
+            if names != self.audio_names:
+                self.audio_names = names
+                if state.audio_device not in names:
+                    state.audio_device = None
+                self.resize_window()
+        except Exception:
+            pass
         self.apply_settings()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         threading.Thread(target=capture_loop, args=(gen,), daemon=True).start()
