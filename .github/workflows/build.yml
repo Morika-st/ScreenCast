@@ -20,7 +20,7 @@ jobs:
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_dl
           $f = Get-ChildItem -Recurse ffmpeg_dl -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item $f.FullName pc\ffmpeg.exe
-      - run: pyinstaller --onefile --windowed --name ScreenCast --hidden-import pyaudiowpatch --add-binary "pc/ffmpeg.exe;." pc/screen_cast.py
+      - run: pyinstaller --onefile --windowed --name ScreenCast --icon pc/icon.ico --hidden-import pyaudiowpatch --add-binary "pc/ffmpeg.exe;." pc/screen_cast.py
       - uses: actions/upload-artifact@v4
         with:
           name: ScreenCast-PC-exe
