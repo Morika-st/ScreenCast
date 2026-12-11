@@ -116,7 +116,7 @@ class MainActivity : Activity() {
 
     private val retryRun = Runnable { if (connected) startLive() }
     private var watchStart = 0L
-    private val watchRun = Runnable {
+    private val watchRun: Runnable = Runnable {
         if (connected && !rendered) {
             val waited = System.currentTimeMillis() - watchStart
             // компьютер ещё готовит поток (идёт буферизация): ждём, а не снижаем качество зря,
