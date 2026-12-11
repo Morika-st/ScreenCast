@@ -540,6 +540,9 @@ def build_cmd(mode, enc, kb, geo, mon_idx, out_w, out_h, fps, fmt="ts", audio=No
         src = ["-f", "x11grab", "-framerate", str(fps), "-video_size", f"{sw}x{sh}",
                "-i", f"{disp}+{geo['left']},{geo['top']}"]
     if mode != "zerocopy":
+        # ровные 60 кадров/с с растущими метками времени; у gdigrab метки «прыгают», и видеокарта
+        # (nvenc) останавливается с ошибкой «Generated dts does not increase» через несколько кадров
+        vf.append(f"fps={fps}")
         if (out_w, out_h) != (sw, sh):
             vf.append(f"scale={out_w}:{out_h}:flags=fast_bilinear")
         vf.append("format=yuv420p" if enc == "libx264" else "format=nv12")
@@ -568,6 +571,7 @@ def build_cmd(mode, enc, kb, geo, mon_idx, out_w, out_h, fps, fmt="ts", audio=No
 
 
 WORKING_MODE = {}
+MODE_FAIL = {}  # (кодировщик, способ захвата) -> когда он в последний раз упал сразу после запуска
 
 
 def capture_modes(enc, geo, out_w, out_h):
@@ -587,7 +591,9 @@ def capture_modes(enc, geo, out_w, out_h):
     if pref in modes:
         modes.remove(pref)
         modes.insert(0, pref)
-    return modes
+    # способ, который недавно сразу падал, пробуем в последнюю очередь
+    bad = [m for m in modes if time.time() - MODE_FAIL.get((enc, m), 0) < 300]
+    return [m for m in modes if m not in bad] + bad
 # ---------------------------------------------------------------- JPEG-поток (запасной, для браузера)
 PAGE = r'''<!doctype html>
 <html><head><meta charset="utf-8"><title>ScreenCast</title>
@@ -868,7 +874,8 @@ def tail_log():
         return "нет лога"
     for line in reversed(lines):
         line = line.strip()
-        if line and not line.startswith("---") and "-hide_banner" not in line:
+        if (line and not line.startswith("---") and "-hide_banner" not in line
+                and not re.match(r"\d\d:\d\d:\d\d ", line)):  # свои строки времени пропускаем
             return line[:110]
     return "ffmpeg ничего не сообщил"
 
@@ -1056,9 +1063,16 @@ class Handler(BaseHTTPRequestHandler):
             state.audio_live = bool(feeder)
             self.wfile.write(data)
             fd = proc.stdout.fileno()
+            used, t_stream = mode, time.time()
             while state.running and state.preset_ver == ver:
                 data = os.read(fd, 65536)
                 if not data:
+                    if state.running and state.preset_ver == ver and time.time() - t_stream < 3:
+                        # ffmpeg умер почти сразу: запоминаем, чтобы в следующий раз взять другой способ захвата
+                        MODE_FAIL[(enc, used)] = time.time()
+                        WORKING_MODE.pop(enc, None)
+                        state.last_error = f"Захват «{used}» остановился сразу: " + tail_log()
+                        log_line(f"режим {used} остановился через {time.time() - t_stream:.1f} с")
                     break
                 self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):

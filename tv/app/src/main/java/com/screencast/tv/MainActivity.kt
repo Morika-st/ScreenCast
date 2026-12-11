@@ -116,19 +116,19 @@ class MainActivity : Activity() {
 
     private val retryRun = Runnable { if (connected) startLive() }
     private var watchStart = 0L
-    private val watchRun = object : Runnable {
-      override fun run() {
-          if (connected && !rendered) {
-              val waited = System.currentTimeMillis() - watchStart
-              if (player?.playbackState == Player.STATE_BUFFERING && waited < 20000) {
+    private val watchRun: Runnable = Runnable {
+        if (connected && !rendered) {
+            val waited = System.currentTimeMillis() - watchStart
+            // компьютер ещё готовит поток (идёт буферизация): ждём, а не снижаем качество зря,
+            // иначе каждый новый запрос заставляет компьютер начинать всё заново
+            if (player?.playbackState == Player.STATE_BUFFERING && waited < 20000) {
                 say("Компьютер готовит картинку… ${waited / 1000} с", 4)
-                ui.postDelayed(this, 3000)   // this вместо watchRun
-              } else {
+                ui.postDelayed(watchRun, 3000)
+            } else {
                 onLiveFailed("картинка не пришла за ${waited / 1000} с")
-              }
-          }
-      }
-  }
+            }
+        }
+    }
     private val hideDebug = Runnable { debug.visibility = View.GONE }
 
     // Защита от накопления задержки: после сбоя Wi-Fi плеер набирает запас кадров и потом
