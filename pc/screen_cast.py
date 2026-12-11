@@ -79,6 +79,8 @@ class State:
         self.audio_on = True       # передавать звук компьютера
         self.volume = 100          # громкость 0..100 (0 — тишина), меняется на лету
         self.audio_device = None   # имя выбранного источника звука; None — динамики по умолчанию
+        self.audio_peak = 0.0      # уровень звука 0..1 (для индикатора в окне)
+        self.audio_live = False    # звук сейчас уходит в ffmpeg
         self.audio_error = ""
         self.last_ping = 0.0       # когда ТВ в последний раз стучался в /ping (автопоиск)
         self.last_ping_ip = ""
@@ -194,7 +196,26 @@ def short_dev(name, n=34):
     return name if len(name) <= n else name[:n - 1] + "…"
 
 
-def open_loopback():
+def pcm16(data, fmt, pa):
+    """Приводит кусочек звука любого формата к 16 битам (ffmpeg ждёт именно их)."""
+    if fmt == pa.paInt16:
+        return data
+    if fmt == pa.paFloat32:
+        f = array("f")
+        f.frombytes(data[:len(data) // 4 * 4])
+        return array("h", [max(-32768, min(32767, int(v * 32767))) for v in f]).tobytes()
+    if fmt == pa.paInt32:  # старшие два байта каждого отсчёта
+        n = len(data) // 4 * 4
+        out = bytearray(n // 2)
+        out[0::2], out[1::2] = data[2:n:4], data[3:n:4]
+        return bytes(out)
+    n = len(data) // 3 * 3  # paInt24
+    out = bytearray(n // 3 * 2)
+    out[0::2], out[1::2] = data[1:n:3], data[2:n:3]
+    return bytes(out)
+
+
+def open_portaudio():
     """Звук Windows (всё, что играет на компьютере): WASAPI loopback через pyaudiowpatch.
     Перебирает устройства и параметры, пока что-то не откроется (на разных звуковых картах
     подходят разные частоты и число каналов — «Unanticipated host error» как раз про это).
@@ -203,12 +224,10 @@ def open_loopback():
     Возвращает (частота, каналы, очередь кусочков звука, функция закрытия)."""
     if not IS_WIN:
         raise RuntimeError("звук поддерживается только в Windows")
-    if AUDIO_CACHE["fail_until"] > time.time():
-        raise RuntimeError(AUDIO_CACHE["fail_msg"])
     import pyaudiowpatch as pa
     p = pa.PyAudio()
     errors = []
-    deadline = time.time() + 3.0  # на весь перебор — не больше трёх секунд
+    deadline = time.time() + 5.0  # на весь перебор — не больше пяти секунд
     try:
         plan = []
         for dev in _loopback_candidates(p, pa):
@@ -218,13 +237,13 @@ def open_loopback():
             for rate in rates:
                 for ch in chans:
                     for fpb in (512, 0, rate // 100, 1024):
-                        for fmt in (pa.paInt16, pa.paFloat32):  # у части карт рабочий формат только float32
+                        for fmt in (pa.paInt16, pa.paFloat32, pa.paInt32, pa.paInt24):  # у части карт формат другой
                             plan.append((dev, rate, ch, fpb, fmt))
 
         def likely(it):  # сначала самые правдоподобные сочетания, редкие — в конец
             dev, rate, ch, fpb, fmt = it
             drate, dch = int(dev["defaultSampleRate"]), int(dev["maxInputChannels"])
-            return (rate != drate or ch != dch, ch != 2)
+            return (rate != drate or ch != dch, ch != 2, fpb not in (512, 0))
         plan.sort(key=likely)  # сортировка устойчивая: внутри группы порядок «512, авто, 10 мс…», int16 до float32
         if not plan:
             raise RuntimeError("не найдено устройство для записи звука")
@@ -237,12 +256,8 @@ def open_loopback():
                 break
             q = queue.Queue()
 
-            def callback(data, frames, tinfo, status, q=q, flt=(fmt == pa.paFloat32)):
-                if flt:  # в ffmpeg отдаём всегда 16 бит
-                    f = array("f")
-                    f.frombytes(data)
-                    data = array("h", [max(-32768, min(32767, int(v * 32767))) for v in f]).tobytes()
-                q.put(data)
+            def callback(data, frames, tinfo, status, q=q, fmt=fmt):
+                q.put(pcm16(data, fmt, pa))  # в ffmpeg отдаём всегда 16 бит
                 return (None, pa.paContinue)
 
             try:
@@ -265,11 +280,62 @@ def open_loopback():
         raise
     p.terminate()
     AUDIO_CACHE["ok"] = None
-    msg = errors[0] if errors else "не удалось открыть запись звука"
+    raise RuntimeError("\n".join(errors) or "не удалось открыть запись звука")
+
+
+def open_soundcard():
+    """Запасной способ записи звука: библиотека soundcard (сама подгоняет формат под устройство)."""
+    import numpy as np
+    import soundcard as scd
+    spk = None
+    if state.audio_device:
+        want = state.audio_device.replace(" [Loopback]", "")
+        spk = next((x for x in scd.all_speakers() if x.name == want), None)
+        if spk is None:
+            raise RuntimeError(f"выбранный источник звука не найден: {want}")
+    else:
+        spk = scd.default_speaker()
+    mic = scd.get_microphone(spk.id, include_loopback=True)
+    rate, ch = 48000, 2
+    q, stop, ready, err = queue.Queue(), threading.Event(), threading.Event(), []
+
+    def worker():
+        try:
+            with mic.recorder(samplerate=rate, channels=ch, blocksize=rate // 50) as rec:
+                ready.set()
+                while not stop.is_set():
+                    data = rec.record(numframes=rate // 100)
+                    q.put((np.clip(data, -1, 1) * 32767).astype("<i2").tobytes())
+        except Exception as e:  # noqa: BLE001
+            err.append(e)
+            ready.set()
+    threading.Thread(target=worker, daemon=True).start()
+    ready.wait(3)
+    if err:
+        raise RuntimeError(str(err[0]))
+    return rate, ch, q, stop.set
+
+
+def open_loopback():
+    """Открывает запись звука: сначала PortAudio, если не вышло — soundcard.
+    Если ничего не подошло, минуту не пробуем снова, чтобы не задерживать трансляцию."""
+    if not IS_WIN:
+        raise RuntimeError("звук поддерживается только в Windows")
+    if AUDIO_CACHE["fail_until"] > time.time():
+        raise RuntimeError(AUDIO_CACHE["fail_msg"])
+    errors = []
+    for name, fn in (("PortAudio", open_portaudio), ("soundcard", open_soundcard)):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"[{name}] {e}")
+    full = "\n".join(errors)
+    first = errors[0].split("\n")[0]
+    msg = first if len(first) <= 90 else first[:89] + "…"
     AUDIO_CACHE["fail_until"], AUDIO_CACHE["fail_msg"] = time.time() + 60, msg
     try:  # подробности — в лог, чтобы можно было разобраться
         with open(os.path.join(tempfile.gettempdir(), "screencast_audio.log"), "w", encoding="utf-8") as fh:
-            fh.write("\n".join(errors))
+            fh.write(full)
     except OSError:
         pass
     raise RuntimeError(msg)
@@ -315,6 +381,12 @@ class AudioFeeder(threading.Thread):
                         break
                 now = int((time.monotonic() - t0) * rate)
                 if chunk:
+                    try:  # уровень для индикатора в окне
+                        pk = array("h")
+                        pk.frombytes(chunk[:len(chunk) // 2 * 2])
+                        state.audio_peak = max(map(abs, pk[::6])) / 32768.0 if pk else 0.0
+                    except ValueError:
+                        pass
                     chunk = scale_pcm(chunk, state.volume)
                     frames = len(chunk) // self.bpf
                     pad = now - (written + frames)  # кусочек должен заканчиваться «сейчас»
@@ -801,6 +873,29 @@ def tail_log():
     return "ffmpeg ничего не сообщил"
 
 
+def read_first(proc, timeout):
+    """Ждёт первые данные от ffmpeg не дольше timeout секунд. None — не дождались."""
+    box = []
+
+    def reader():
+        try:
+            box.append(os.read(proc.stdout.fileno(), 65536))
+        except OSError:
+            box.append(b"")
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box[0] if box else None
+
+
+def log_line(text):
+    try:
+        with open(os.path.join(tempfile.gettempdir(), "screencast_ffmpeg.log"), "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%H:%M:%S')} {text}\n")
+    except OSError:
+        pass
+
+
 def spawn(cmd, mode, stdin=subprocess.DEVNULL):
     """Запускает ffmpeg; лог пишет в %TEMP%\\screencast_ffmpeg.log."""
     try:
@@ -887,7 +982,10 @@ class Handler(BaseHTTPRequestHandler):
         proc = feeder = closer = None
         counted = False
         try:
+            t_start = time.time()
             HW_READY.wait(20)
+            log_line(f"запрос ТВ, видеокарта проверена за {time.time() - t_start:.1f} с")
+            slow = []
             ver = state.preset_ver
             _, _, bw, bh, bf = PRESETS[state.preset]
             codec, enc, t, note = negotiate((bw, bh, bf), parse_caps(q, fmt))
@@ -906,7 +1004,8 @@ class Handler(BaseHTTPRequestHandler):
                     rate, ch, aq, closer = AUDIO_OPENER()
                     audio = (rate, ch)
                 except Exception as e:
-                    state.audio_error = f"Звук недоступен: {e}"
+                    state.audio_error = f"Звук недоступен: {e} (подробности: screencast_audio.log в %TEMP%)"
+                log_line(f"звук: {'открыт' if audio else state.audio_error}, {time.time() - t_start:.1f} с")
 
             data = b""
             for with_audio in ((True, False) if audio else (False,)):
@@ -923,7 +1022,12 @@ class Handler(BaseHTTPRequestHandler):
                             aq.get_nowait()
                         feeder = AudioFeeder(proc.stdin, aq, rate, ch)
                         feeder.start()
-                    data = os.read(proc.stdout.fileno(), 65536)
+                    t_mode = time.time()
+                    data = read_first(proc, 8 if WORKING_MODE.get(enc) == mode else 14)
+                    log_line(f"режим {mode}: первые данные через {time.time() - t_mode:.1f} с"
+                             if data else f"режим {mode}: данных нет")
+                    if data is None:
+                        slow.append(mode)
                     if data:
                         WORKING_MODE[enc] = mode
                         break
@@ -946,7 +1050,10 @@ class Handler(BaseHTTPRequestHandler):
             state.live_info = (f"{out_w}×{out_h} · {fps} к/с · "
                                f"{'H.265' if codec == 'hevc' else 'H.264'}"
                                f"{' · звук' if feeder else ''}")
+            if slow:
+                note = (note + " · " if note else "") + f"Захват «{slow[0]}» не ответил, взят другой"
             state.note = " · ".join(x for x in (note, state.audio_error) if x)
+            state.audio_live = bool(feeder)
             self.wfile.write(data)
             fd = proc.stdout.fileno()
             while state.running and state.preset_ver == ver:
@@ -959,6 +1066,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             state.last_error = f"Ошибка трансляции: {e}"
         finally:
+            state.audio_live = False
             if feeder:
                 feeder.stop()
             if proc:
@@ -1054,6 +1162,7 @@ class App:
             self.audio_names = []
         self.H = self.compute_h()
         self.sliders, self.drag, self.dragfrac = {}, None, {}
+        self.meter_y, self.peak_disp = 0, 0.0
         self.started = 0.0
 
         try:  # масштаб Windows (125%, 150%...): окно рисуем в базовых координатах и растягиваем
@@ -1220,6 +1329,7 @@ class App:
         y0 += 94
 
         vf = self.frac("vol")
+        self.meter_y = y0
         self.slider_head(y0, "ГРОМКОСТЬ", f"{int(round(vf * 100 / 5)) * 5} %" if vf > 0 else "выключен")
         self.slider("vol", y0 + 30, vf, None)
         y0 += 72
@@ -1476,8 +1586,27 @@ class App:
             self.draw_dynamic()
 
     # ---------- циклы ----------
+    def draw_meter(self):
+        """Индикатор: идёт ли звук с компьютера в ffmpeg (помогает понять, где пропал звук)."""
+        c, S = self.c, self.S
+        c.delete("meter")
+        if not state.running or not state.tv_viewers or not self.meter_y:
+            return
+        x1, x2, y = 150, 300, self.meter_y
+        if not state.audio_live:
+            c.create_text(x1 * S, y * S, text="звук не передаётся", anchor="w", fill=MUTED,
+                          font=("Segoe UI", 9), tags="meter")
+            return
+        self.peak_disp = max(state.audio_peak, self.peak_disp * 0.85)
+        lvl = min(1.0, self.peak_disp ** 0.5)
+        c.create_rectangle(x1 * S, (y - 4) * S, x2 * S, (y + 4) * S, fill=CARD_HI, outline="", tags="meter")
+        if lvl > 0.01:
+            c.create_rectangle(x1 * S, (y - 4) * S, (x1 + (x2 - x1) * lvl) * S, (y + 4) * S,
+                               fill=OK, outline="", tags="meter")
+
     def animate(self):
         live = state.running
+        self.draw_meter()
         key = (live, self.hover == ("power",))
         if live or key != self._btn_key:  # в покое кнопка статична — не перерисовываем зря
             self.phase += 0.12
