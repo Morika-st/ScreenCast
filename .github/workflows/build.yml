@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install mss pillow pyinstaller
+      - run: pip install mss pillow pyinstaller pyaudiowpatch
       - name: Скачать ffmpeg (кодирование видео, кладём внутрь exe)
         shell: pwsh
         run: |
@@ -20,7 +20,7 @@ jobs:
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_dl
           $f = Get-ChildItem -Recurse ffmpeg_dl -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item $f.FullName pc\ffmpeg.exe
-      - run: pyinstaller --onefile --windowed --name ScreenCast --add-binary "pc/ffmpeg.exe;." pc/screen_cast.py
+      - run: pyinstaller --onefile --windowed --name ScreenCast --hidden-import pyaudiowpatch --add-binary "pc/ffmpeg.exe;." pc/screen_cast.py
       - uses: actions/upload-artifact@v4
         with:
           name: ScreenCast-PC-exe
