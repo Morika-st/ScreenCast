@@ -114,9 +114,9 @@ class MainActivity : Activity() {
     @Volatile private var searching = true
     @Volatile private var connected = false
 
-    private val retryRun = Runnable { if (connected) startLive() }
-    private var watchStart = 0L
-    private val watchRun = Runnable {
+    private val retryRun: Runnable = Runnable { if (connected) startLive() }
+private var watchStart = 0L
+private val watchRun: Runnable = Runnable {
         if (connected && !rendered) {
             val waited = System.currentTimeMillis() - watchStart
             // компьютер ещё готовит поток (идёт буферизация): ждём, а не снижаем качество зря,
