@@ -113,7 +113,9 @@ def find_ffmpeg():
 
 FFMPEG = find_ffmpeg()
 HW = {"hevc": None, "h264": None}
+VERSION = "2026.12.12-1"
 HW_READY = threading.Event()
+PROBE_READY = threading.Event()
 HAS_DDAGRAB = False
 PROCS = set()  # запущенные ffmpeg, чтобы не оставлять их после закрытия программы
 PROCS_LOCK = threading.Lock()
@@ -442,6 +444,53 @@ def detect_hw():
                     pass
     finally:
         HW_READY.set()
+    try:
+        probe_modes()
+    except Exception as e:
+        log_line(f"проверка захвата: ошибка {e}")
+    finally:
+        PROBE_READY.set()
+
+
+def probe_modes():
+    """Один раз при запуске: пробует каждый способ захвата настоящей командой (90 кадров, без звука)
+    и запоминает, какой работает. Так телевизору не приходится ждать зависший способ."""
+    if not FFMPEG:
+        return
+    encs = []
+    for e in (HW["h264"], HW["hevc"]):
+        if e and e not in encs:
+            encs.append(e)
+    if not encs and not IS_WIN:
+        encs = ["libx264"]
+    with mss.mss() as sct:
+        geo = sct.monitors[min(1, len(sct.monitors) - 1)]
+    for enc in encs:
+        for mode in capture_modes(enc, geo, *fit(geo["width"], geo["height"], geo["width"], geo["height"])):
+            if mode == "zerocopy":
+                ow, oh = geo["width"], geo["height"]
+            else:
+                ow, oh = fit(geo["width"], geo["height"], 1920, 1080)
+            cmd = build_cmd(mode, enc, 8000, geo, 1, ow, oh, 60, "ts", None)
+            cmd = cmd[:-9] + ["-frames:v", "90", "-f", "null", "-"]
+            t0 = time.time()
+            ok, why = False, ""
+            try:
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   timeout=12, creationflags=NO_WINDOW)
+                why = (r.stderr or "").strip().splitlines()[-1:] and (r.stderr or "").strip().splitlines()[-1] or ""
+                ok = r.returncode == 0 and "dts" not in (r.stderr or "")
+            except subprocess.TimeoutExpired:
+                why = "завис"
+            except Exception as e:
+                why = str(e)
+            log_line(f"проверка {enc}/{mode}: {'работает' if ok else 'НЕ работает'} "
+                     f"({time.time() - t0:.1f} с) {'' if ok else why}")
+            if ok:
+                WORKING_MODE[enc] = mode
+                MODE_BAD.discard((enc, mode))
+                break
+            MODE_BAD.add((enc, mode))
 
 
 def parse_caps(q, fmt="ts"):
@@ -571,6 +620,7 @@ def build_cmd(mode, enc, kb, geo, mon_idx, out_w, out_h, fps, fmt="ts", audio=No
 
 
 WORKING_MODE = {}
+MODE_BAD = set()  # (кодировщик, способ) не прошёл проверку при запуске
 MODE_FAIL = {}  # (кодировщик, способ захвата) -> когда он в последний раз упал сразу после запуска
 
 
@@ -592,7 +642,7 @@ def capture_modes(enc, geo, out_w, out_h):
         modes.remove(pref)
         modes.insert(0, pref)
     # способ, который недавно сразу падал, пробуем в последнюю очередь
-    bad = [m for m in modes if time.time() - MODE_FAIL.get((enc, m), 0) < 300]
+    bad = [m for m in modes if time.time() - MODE_FAIL.get((enc, m), 0) < 300 or (enc, m) in MODE_BAD]
     return [m for m in modes if m not in bad] + bad
 # ---------------------------------------------------------------- JPEG-поток (запасной, для браузера)
 PAGE = r'''<!doctype html>
@@ -991,11 +1041,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             t_start = time.time()
             HW_READY.wait(20)
-            log_line(f"запрос ТВ, видеокарта проверена за {time.time() - t_start:.1f} с")
+            PROBE_READY.wait(25)
+            log_line(f"v{VERSION}: запрос ТВ {self.path.split('?')[0]}?{urllib.parse.urlencode({k: v[0] for k, v in q.items()}, safe="@")}, "
+                     f"ожидание проверки {time.time() - t_start:.1f} с")
             slow = []
             ver = state.preset_ver
             _, _, bw, bh, bf = PRESETS[state.preset]
-            codec, enc, t, note = negotiate((bw, bh, bf), parse_caps(q, fmt))
+            tv_caps = parse_caps(q, fmt)
+            codec, enc, t, note = negotiate((bw, bh, bf), tv_caps)
+            tv_txt = ", ".join(f"{'H.265' if k == 'hevc' else 'H.264'} {c[0]}×{c[1]}@{c[2]}" for k, c in tv_caps.items() if c)
+            if note:
+                note += f" (ТВ сообщил: {tv_txt})"
             with mss.mss() as sct:
                 idx = min(state.monitor, len(sct.monitors) - 1)
                 geo = sct.monitors[idx]
@@ -1006,7 +1062,9 @@ class Handler(BaseHTTPRequestHandler):
             # звук компьютера (если не получится — идём дальше без него и говорим почему)
             audio = aq = None
             state.audio_error = ""
-            if state.audio_on:
+            if state.audio_on and "noaudio" in q:
+                state.audio_error = "Звук выключен на этой попытке (ТВ не принял картинку со звуком)"
+            elif state.audio_on:
                 try:
                     rate, ch, aq, closer = AUDIO_OPENER()
                     audio = (rate, ch)
@@ -1192,7 +1250,7 @@ class App:
         self.zoom = max(1.0, float(os.environ.get("SC_ZOOM") or auto))
         self.S = self.base_S * self.zoom
         root.tk.call("tk", "scaling", self.S * 96 / 72)
-        root.title("ScreenCast")
+        root.title(f"ScreenCast {VERSION}")
         try:  # значок окна и панели задач
             self._icon = tk.PhotoImage(data=LOGO_B64)
             root.iconphoto(True, self._icon)

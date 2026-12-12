@@ -107,6 +107,7 @@ class MainActivity : Activity() {
     private var lock: WifiManager.MulticastLock? = null
     private var host = ""
     private var hostPort = 8080
+    private val VERSION = "2026.12.12-1"
     private var attempt = 0          // 0 = как есть, 1 = до 1080p60 H.264, 2 = до 720p30 H.264
     private var failCount = 0
     private var rendered = false     // кадр текущей попытки уже показан
@@ -116,21 +117,19 @@ class MainActivity : Activity() {
 
     private val retryRun = Runnable { if (connected) startLive() }
     private var watchStart = 0L
-private val watchRun = object : Runnable {
-    override fun run() {
+    private val watchRun: Runnable = Runnable {
         if (connected && !rendered) {
             val waited = System.currentTimeMillis() - watchStart
-            // компьютер ещё готовит поток: ждём, а не снижаем качество зря
-            if (player?.playbackState == Player.STATE_BUFFERING && waited < 20000) {
+            // компьютер ещё готовит поток (идёт буферизация): ждём, а не снижаем качество зря,
+            // иначе каждый новый запрос заставляет компьютер начинать всё заново
+            if (player?.playbackState == Player.STATE_BUFFERING && waited < 12000) {
                 say("Компьютер готовит картинку… ${waited / 1000} с", 4)
-                ui.postDelayed(this, 3000)   // this, а не watchRun
+                ui.postDelayed(watchRun, 3000)
             } else {
                 onLiveFailed("картинка не пришла за ${waited / 1000} с")
             }
         }
     }
-}
-
     private val hideDebug = Runnable { debug.visibility = View.GONE }
 
     // Защита от накопления задержки: после сбоя Wi-Fi плеер набирает запас кадров и потом
@@ -438,10 +437,13 @@ private val watchRun = object : Runnable {
         ui.postDelayed(retryRun, delayMs)
     }
 
+    // 0: как есть, со звуком; 1: то же без звука (проверка, не мешает ли звук плееру);
+    // 2: без звука до 1080p60; 3: без звука до 720p30; дальше — браузерный режим
     private fun capParam() = when (attempt) {
         0 -> ""
-        1 -> "&cap=1080p60"
-        else -> "&cap=720p30"
+        1 -> "&noaudio=1"
+        2 -> "&noaudio=1&cap=1080p60"
+        else -> "&noaudio=1&cap=720p30"
     }
 
     private fun startLive() {
@@ -451,7 +453,7 @@ private val watchRun = object : Runnable {
         web.visibility = View.GONE
         video.visibility = View.VISIBLE
         val url = "http://$host:$hostPort/live.ts?${caps()}${capParam()}"
-        say("Подключаюсь к $host… (попытка ${attempt + 1})", 10)
+        say("Подключаюсь к $host… (попытка ${attempt + 1}${if (attempt >= 1) ", без звука" else ""}) · v$VERSION", 10)
         val p = ensurePlayer()
         speed = 1f
         p.setPlaybackParameters(PlaybackParameters(1f))
@@ -481,8 +483,8 @@ private val watchRun = object : Runnable {
             // Картинка так и не появилась: снижаем качество, в конце — браузерный режим
             attempt++
             // запасной браузерный режим (с большой задержкой) — только в самом конце, после нескольких попыток
-            if (attempt <= 6) {
-                say("Не получилось ($reason). Снижаю качество…", 8)
+            if (attempt <= 3) {
+                say("Не получилось ($reason). " + (if (attempt == 1) "Пробую без звука…" else "Снижаю качество…"), 8)
                 player?.stop()
                 scheduleRetry(600)
             } else {
